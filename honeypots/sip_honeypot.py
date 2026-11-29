@@ -54,17 +54,37 @@ SIP_MAX_MESSAGES_PER_CONN = max(1, int(os.environ.get('SIP_MAX_MESSAGES_PER_CONN
 SIP_CONN_TIMEOUT = max(2.0, float(os.environ.get('SIP_CONN_TIMEOUT', '20')))
 TRACE_ENABLED = os.environ.get('SIP_TRACE', '0').lower() not in ('0', 'false', 'no')
 TRACE_IP = os.environ.get('SIP_TRACE_IP', '').strip()
-# Low-noise header capture (Via/Contact/User-Agent only), independent of the chatty SIP_TRACE.
-CAPTURE_HEADERS = os.environ.get('SIP_CAPTURE_HEADERS', '0').lower() not in ('0', 'false', 'no')
-# Durable, per-feeder header log (survives journal rotation); written only when CAPTURE_HEADERS is on.
-CAPTURE_FILE = os.environ.get('SIP_CAPTURE_FILE',
-                              os.path.join(os.environ.get('DB_DIR', 'data'), 'sip_headers.log'))
-_capture_lock = threading.Lock()
-# Raw-byte hex dump of packets that FAIL clean SIP parse (or parse with a non-standard method) —
-# for decoding H.323 / binary / TCP-framing junk the SIP parser mangles. Separate opt-in (noisier).
-CAPTURE_RAW = os.environ.get('SIP_CAPTURE_RAW', '0').lower() not in ('0', 'false', 'no')
-_SIP_METHODS = {'INVITE', 'ACK', 'BYE', 'CANCEL', 'OPTIONS', 'REGISTER', 'PRACK',
-                'SUBSCRIBE', 'NOTIFY', 'PUBLISH', 'INFO', 'REFER', 'MESSAGE', 'UPDATE'}
+
+
+# --- NEW: one atomic-append record per message (opt-in via SIP_RECORD_FILE). Additive, best-effort,
+# never breaks a knock. Each record = a len-framed verbatim message written in a SINGLE os.write()
+# under O_APPEND, so the 5060/5061 processes share one FIXED file without interleaving (no counter/lock,
+# no symlink). Identity, rotation and archive-naming live in the HARNESS: it derives the archive name
+# from the file's first-event-time (pop-<firstts>.rec) -- known as soon as the file has a record, so
+# (file,offset) ids stay stable while it feeds the live file incrementally -- and rotates by mv. See
+# sip-relay-investigation notes/investigation-log/log-format-redesign.md. ---
+POP = os.environ.get('SOURCE_ID', socket.gethostname().split('.')[0])
+RECORD_FILE = os.environ.get('SIP_RECORD_FILE')            # unset => new format OFF (no disruption)
+
+
+def capture_raw_record(client_ip, transport, raw):
+    """Append one len-framed verbatim record: 'ts= pop= ip= p= len=\\n<raw>'. Atomic single os.write
+    under O_APPEND (safe across the 5060/5061 processes + threads, no lock). Binary-safe, best-effort."""
+    if not RECORD_FILE or not raw:
+        return
+    try:
+        ts = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime()) + f".{int(time.time()*1000)%1000:03d}Z"
+        header = f"ts={ts} pop={POP} ip={client_ip} p={transport or '?'}/{SIP_PORT} len={len(raw)}\n".encode('ascii', 'replace')
+        rec = header + raw + (b'' if raw.endswith(b'\n') else b'\n')
+        fd = os.open(RECORD_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, rec)          # ONE atomic append; concurrent writers can't interleave
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
 SIP_AUTH_CHALLENGE_MODE = os.environ.get('SIP_AUTH_CHALLENGE_MODE', 'mixed').strip().lower()
 SIP_OK_DIALPLAN = os.environ.get('SIP_OK_DIALPLAN', '+,bare,00,011,9').strip().lower()
 SIP_DEDUP_WINDOW_SEC = int(os.environ.get('SIP_DEDUP_WINDOW_SEC', '60'))
@@ -236,44 +256,6 @@ def trace(session_id, client_ip, stage, **fields):
     suffix = ' '.join(f'{k}={v!r}' for k, v in fields.items())
     base = f"SIPTRACE sid={session_id} ip={client_ip} stage={stage}"
     print(f"{base} {suffix}".rstrip(), flush=True)
-
-
-def capture_headers_line(text):
-    """Append a header-capture line to the durable SIP_CAPTURE_FILE (triage step) — survives
-    journal rotation, one file per feeder. Best-effort; never let logging break a knock."""
-    if not CAPTURE_FILE:
-        return
-    ts = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-    try:
-        with _capture_lock:
-            with open(CAPTURE_FILE, 'a') as f:
-                f.write(f"{ts} {text}\n")
-    except Exception:
-        pass
-
-
-def _rawdump_reason(req):
-    """Return a reason if this parse looks non-SIP/garbled (worth a raw hex dump), else None."""
-    if req is None:
-        return 'parse_fail'
-    if (req.get('method') or '') not in _SIP_METHODS:
-        return 'garbled_method'
-    return None
-
-
-def capture_raw_bytes(client_ip, raw, reason):
-    """Hex-dump a packet that failed clean SIP parse — for decoding H.323 / binary / TCP-framing
-    junk. Gated by SIP_CAPTURE_RAW; honors SIP_TRACE_IP; SIPTRACE-prefixed (monitor forwards it);
-    truncated to 1 KB; best-effort. Hex keeps binary out of the log (grep-safe)."""
-    if not CAPTURE_RAW or (TRACE_IP and client_ip != TRACE_IP):
-        return
-    try:
-        line = (f"SIPTRACE ip={client_ip} stage=rawdump reason={reason} "
-                f"bytes={len(raw)} hex={raw[:1024].hex()}")
-        print(line, flush=True)
-        capture_headers_line(line)
-    except Exception:
-        pass
 
 
 def should_emit_knock(client_ip):
@@ -1007,12 +989,11 @@ def process_sip_request(req, client_ip, client_port=None, transport=None, allow_
         common['sip_from_user'] = from_user
     if ack_age_ms is not None:
         common['sip_ack_age_ms'] = ack_age_ms
-    # Header-capture triage: emit the full Via stack, Contact, and User-Agent for internal-IP
-    # traceback + tooling fingerprint (branch pattern / UA). Gated on its own low-noise
-    # SIP_CAPTURE_HEADERS flag (breadth, one line per knock) OR the verbose SIP_TRACE; honors
-    # SIP_TRACE_IP. SIPTRACE-prefixed so the monitor forwards it (a bare print is dropped as
-    # non-JSON, non-*TRACE). See sip_todo.md "In progress: SIP Via/Contact".
-    if (CAPTURE_HEADERS or TRACE_ENABLED) and (not TRACE_IP or client_ip == TRACE_IP):
+    # Live header trace (SIP_TRACE only, default-off debug view): emit the Via stack, Contact,
+    # User-Agent + SDP markers as a SIPTRACE line the monitor forwards to the journal. The durable
+    # header log was retired in favour of the raw .rec (SIP_RECORD_FILE). Honors SIP_TRACE_IP;
+    # SIPTRACE-prefixed so the monitor forwards it (a bare print is dropped as non-JSON, non-*TRACE).
+    if TRACE_ENABLED and (not TRACE_IP or client_ip == TRACE_IP):
         _body = req.get('body') or ''
         _sdp_c = next((ln for ln in _body.splitlines() if ln.startswith('c=')), '')  # RTP media IP
         _sdp_m = next((ln for ln in _body.splitlines() if ln.startswith('m=')), '')  # RTP media port
@@ -1022,7 +1003,7 @@ def process_sip_request(req, client_ip, client_port=None, transport=None, allow_
         # Keep a normal method bare (INVITE/OPTIONS/…) so downstream parsers still match
         # `method=OPTIONS` / `method=(\w+)`; only backslash-escape a binary/non-ASCII token (e.g.
         # an H.225 PDU our parser read as `method=J\x00…`) so raw NUL/control bytes never enter the
-        # log line and trip grep into binary mode. The rawdump (garbled_method) still has the full hex.
+        # log line and trip grep into binary mode.
         _m = method if (method.isascii() and method.isprintable()) else method.encode('unicode_escape').decode('ascii')
         _hdr_line = (f"SIPTRACE sid={_header_first(headers, 'call-id')} ip={client_ip} "
                      f"p={transport or '?'}/{SIP_PORT} stage=headers method={_m} uri={uri[:200]!r} "
@@ -1031,16 +1012,6 @@ def process_sip_request(req, client_ip, client_port=None, transport=None, allow_
                      f"session_id={_sess!r} "
                      f"sdp_c={_sdp_c!r} sdp_m={_sdp_m!r}")
         print(_hdr_line, flush=True)          # live view: monitor forwards SIPTRACE → journal
-        if CAPTURE_HEADERS:
-            capture_headers_line(_hdr_line)   # durable per-feeder file (survives journal rotation)
-            # Full header set + body (durable file only, not forwarded live) — surfaces every header
-            # (Session-ID, Supported, Allow, Min-SE, x-cisco-*, Remote-Party-ID, P-Asserted-Identity,
-            # Reason, etc.) + SDP for H.323->SIP interworking detection and general forensics. repr()
-            # keeps it one grep-safe line; bounded so a pathological body can't bloat the file.
-            _full = (f"SIPTRACE sid={_header_first(headers, 'call-id')} ip={client_ip} "
-                     f"p={transport or '?'}/{SIP_PORT} stage=fullmsg method={_m} uri={uri[:200]!r} "
-                     f"headers={repr(headers)[:3000]} body={_body[:1200]!r}")
-            capture_headers_line(_full)
     if method == 'INVITE':
         dial_iso, dial_name, dial_e164, dial_lat, dial_lng = parse_dial_country(uri)
         if not dial_iso:
@@ -1200,10 +1171,8 @@ def udp_loop(sock):
                 trace(session_id, client_ip, 'udp_blocked')
                 continue
             trace(session_id, client_ip, 'udp_recv', bytes=len(data))
+            capture_raw_record(client_ip, 'udp', data)
             req = parse_sip_message(data)
-            _rd = _rawdump_reason(req)
-            if _rd:
-                capture_raw_bytes(client_ip, data, _rd)
             if not req:
                 trace(session_id, client_ip, 'udp_parse_invalid')
                 continue
@@ -1295,10 +1264,8 @@ def handle_tcp_client(client_sock, client_ip, transport='tcp'):
                 break
             message_count += 1
             trace(session_id, client_ip, 'tcp_recv_message', index=message_count, bytes=recv_bytes)
+            capture_raw_record(client_ip, transport, raw)
             req = parse_sip_message(raw)
-            _rd = _rawdump_reason(req)
-            if _rd:
-                capture_raw_bytes(client_ip, raw, _rd)
             if not req:
                 stop_reason = 'parse_invalid'
                 trace(session_id, client_ip, 'tcp_parse_invalid', index=message_count)

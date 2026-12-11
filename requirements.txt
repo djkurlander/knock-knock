@@ -1,4 +1,4 @@
-asyncssh==2.24.1
+asyncssh==2.24.2
 impacket==0.13.1
 geoip2==5.4.0
 redis==8.1.0

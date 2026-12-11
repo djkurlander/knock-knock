@@ -1,7 +1,7 @@
 asyncssh==2.24.2
 impacket==0.13.1
 geoip2==5.4.0
-redis==8.1.0
+redis==8.2.0
 fastapi==0.165.0
 uvicorn[standard]==0.54.0
 phonenumbers==9.0.31

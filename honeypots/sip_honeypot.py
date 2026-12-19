@@ -79,6 +79,7 @@ def capture_raw_record(client_ip, transport, raw):
         fd = os.open(RECORD_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
             os.write(fd, rec)          # ONE atomic append; concurrent writers can't interleave
+            os.fdatasync(fd)           # durable before close: a crash cannot leave a NUL hole (ext4 delayed alloc)
         finally:
             os.close(fd)
     except Exception:
